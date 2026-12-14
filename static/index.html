@@ -31,6 +31,7 @@
   <button id="scan">Scan now</button>
   <label><input type="checkbox" id="only"> Deals only</label>
   <span><span class="dot great"></span>very good deal <span class="dot good" style="margin-left:8px"></span>good deal <span class="dot normal" style="margin-left:8px"></span>other fare</span>
+  <span id="window"></span>
   <span id="status"></span>
 </header>
 <main>
@@ -58,6 +59,7 @@ async function load() {
   }
   sel.value = r.home;
   scanUrl = r.scan_url;
+  document.getElementById('window').textContent = `Trips that start in the next ${r.weeks_ahead} weeks`;
   sel.disabled = !!scanUrl;
   const st = document.getElementById('status');
   st.textContent = scanUrl ? (r.error ? 'Last scan failed: ' + r.error + '. ' : '') + (r.scanned_at ? 'Last scan: ' + new Date(r.scanned_at * 1000).toLocaleString() : 'No scan yet.')

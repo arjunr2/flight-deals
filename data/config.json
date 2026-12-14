@@ -29,7 +29,7 @@
   "exclude_countries": [
     "Canada"
   ],
-  "months_ahead": 3,
+  "weeks_ahead": 8,
   "trip_lengths": [
     2
   ],

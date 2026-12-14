@@ -22,7 +22,8 @@ struct Config {
     home: String,
     areas: Vec<Area>,
     exclude_countries: Vec<String>,
-    months_ahead: u32,
+    /// Only trips that start within this many weeks are scanned and shown.
+    weeks_ahead: u64,
     /// SerpApi `travel_duration`: 1 = weekend, 2 = one week, 3 = two weeks.
     trip_lengths: Vec<u32>,
     /// SerpApi `stops`: 1 = nonstop, 2 = one stop or fewer, 3 = two or fewer.
@@ -63,7 +64,7 @@ impl Default for Config {
                 area("South America", "/m/06n3y", 960, None),
             ],
             exclude_countries: vec!["Canada".into()],
-            months_ahead: 3,
+            weeks_ahead: 8,
             trip_lengths: vec![2],
             stops: 2,
             max_extra_minutes: 210.0,
@@ -182,14 +183,29 @@ fn api_key() -> Option<String> {
         .filter(|k| !k.is_empty())
 }
 
-/// Calendar month (1-12) of a Unix time, UTC.
-fn month_of(unix: u64) -> u32 {
+/// Calendar date (year, month, day) of a Unix time, UTC.
+fn date_of(unix: u64) -> (i64, u32, u32) {
     let z = (unix / 86400) as i64 + 719468;
-    let doe = z - z.div_euclid(146097) * 146097;
+    let era = z.div_euclid(146097);
+    let doe = z - era * 146097;
     let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
     let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
     let mp = (5 * doy + 2) / 153;
-    (if mp < 10 { mp + 3 } else { mp - 9 }) as u32
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (yoe + era * 400 + (m <= 2) as i64, m as u32, (doy - (153 * mp + 2) / 5 + 1) as u32)
+}
+
+fn iso_date(unix: u64) -> String {
+    let (y, m, d) = date_of(unix);
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+/// The calendar months that the window from `now` to `weeks` later touches.
+fn months_in_window(now: u64, weeks: u64) -> Vec<u32> {
+    let (y0, m0, _) = date_of(now);
+    let (y1, m1, _) = date_of(now + weeks * 7 * 86400);
+    let n = (y1 - y0) * 12 + m1 as i64 - m0 as i64;
+    (0..=n.min(5)).map(|i| (m0 - 1 + i as u32) % 12 + 1).collect()
 }
 
 fn miles(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
@@ -215,12 +231,11 @@ async fn scan(app: &App, key: &str) -> Result<usize, String> {
     let cfg = app.lock().unwrap().config.clone();
     let client = reqwest::Client::new();
     let t = now();
-    let first_month = month_of(t);
+    let months = months_in_window(t, cfg.weeks_ahead);
     let mut found = Vec::new();
     for area in &cfg.areas {
-        for m in 0..cfg.months_ahead {
+        for &month in &months {
             for &len in area.trip_lengths.as_ref().unwrap_or(&cfg.trip_lengths) {
-                let month = (first_month - 1 + m) % 12 + 1;
                 let body = client
                     .get("https://serpapi.com/search")
                     .query(&[
@@ -326,7 +341,8 @@ fn median(v: &mut [f64]) -> f64 {
     if n % 2 == 1 { v[n / 2] } else { (v[n / 2 - 1] + v[n / 2]) / 2.0 }
 }
 
-fn deals(samples: &[Sample], cfg: &Config) -> Vec<Deal> {
+fn deals(samples: &[Sample], cfg: &Config, now: u64) -> Vec<Deal> {
+    let (first, last) = (iso_date(now), iso_date(now + cfg.weeks_ahead * 7 * 86400));
     let Some((hlat, hlon)) = home_coords(&cfg.home) else { return vec![] };
     let ok = |s: &&Sample| {
         s.home == cfg.home
@@ -342,7 +358,8 @@ fn deals(samples: &[Sample], cfg: &Config) -> Vec<Deal> {
     let mut history: HashMap<&str, Vec<f64>> = HashMap::new();
     for s in &usable {
         history.entry(&s.dest_id).or_default().push(s.price);
-        if s.scanned_at == latest {
+        // Older fares stay in the history, but only trips inside the window show.
+        if s.scanned_at == latest && s.start_date >= first && s.start_date <= last {
             let e = best.entry(&s.dest_id).or_insert(s);
             if s.price < e.price {
                 *e = s;
@@ -384,7 +401,7 @@ fn deals(samples: &[Sample], cfg: &Config) -> Vec<Deal> {
 }
 
 fn deals_json(s: &Shared, scan_url: Option<String>) -> serde_json::Value {
-    let d = deals(&s.samples, &s.config);
+    let d = deals(&s.samples, &s.config, now());
     serde_json::json!({
         "home": s.config.home,
         "home_coords": home_coords(&s.config.home),
@@ -393,9 +410,10 @@ fn deals_json(s: &Shared, scan_url: Option<String>) -> serde_json::Value {
         "has_key": api_key().is_some(),
         "error": s.last_error,
         "airports": AIRPORTS.iter().map(|a| (a.0, a.1)).collect::<Vec<_>>(),
-        "searches_per_scan": s.config.areas.iter().map(|a| a.trip_lengths.as_ref().unwrap_or(&s.config.trip_lengths).len() as u32).sum::<u32>() * s.config.months_ahead,
+        "searches_per_scan": s.config.areas.iter().map(|a| a.trip_lengths.as_ref().unwrap_or(&s.config.trip_lengths).len()).sum::<usize>() * months_in_window(now(), s.config.weeks_ahead).len(),
         // Set on the static site, where a scan starts from this GitHub page.
         "scan_url": scan_url,
+        "weeks_ahead": s.config.weeks_ahead,
         "deals": d,
     })
 }
@@ -429,10 +447,13 @@ async fn main() {
         .filter_map(|l| serde_json::from_str(l).ok())
         .collect();
     let app: App = Arc::new(Mutex::new(Shared { config, samples, ..Default::default() }));
-    if std::env::args().nth(1).as_deref() == Some("scan") {
-        // One scan, then write the static site. A failed scan keeps the last data
-        // on the site and exits with an error.
+    let command = std::env::args().nth(1);
+    if let Some(command) = command.filter(|c| c == "scan" || c == "site") {
+        // Write the static site, after one scan for `scan` and from the stored
+        // fares for `site`. A failed scan keeps the last data on the site and
+        // exits with an error.
         let r = match api_key() {
+            _ if command == "site" => Ok(0),
             Some(key) => scan(&app, &key).await,
             None => Err("no SerpApi key".into()),
         };
@@ -445,7 +466,7 @@ async fn main() {
         fs::write("site/index.html", include_str!("../static/index.html")).unwrap();
         fs::write("site/deals.json", deals_json(&s, scan_url).to_string()).unwrap();
         match r {
-            Ok(n) => println!("scan from {}: {n} fares", s.config.home),
+            Ok(n) => println!("{command} from {}: {n} new fares", s.config.home),
             Err(e) => {
                 eprintln!("scan failed: {e}");
                 std::process::exit(1);
@@ -473,7 +494,7 @@ mod tests {
         Sample {
             scanned_at: 1, home: "PIT".into(), dest_id: id.into(), name: id.into(),
             country: "United States".into(), lat, lon, airport: String::new(),
-            start_date: String::new(), end_date: String::new(), price,
+            start_date: "1970-01-20".into(), end_date: String::new(), price,
             duration_min: dur, stops, airline: String::new(), trip: "1 week".into(),
         }
     }
@@ -501,10 +522,13 @@ mod tests {
             sample("phoenix", 33.4, -112.0, 90.0, 900.0, 1),
         ];
         v[5].scanned_at = 1;
-        let d = deals(&v, &Config::default());
+        v.push(sample("late", 30.0, -90.0, 10.0, 150.0, 0));
+        v[6].start_date = "1970-03-15".into();
+        let d = deals(&v, &Config::default(), 0);
         assert_eq!(d[0].sample.dest_id, "vegas");
         assert_eq!(d[0].level, "great");
-        assert!(d.iter().all(|x| x.sample.dest_id != "phoenix"));
-        assert_eq!(month_of(1797206400), 12);
+        assert!(d.iter().all(|x| x.sample.dest_id != "phoenix" && x.sample.dest_id != "late"));
+        assert_eq!(iso_date(1797206400), "2026-12-14");
+        assert_eq!(months_in_window(1797206400, 8), vec![12, 1, 2]);
     }
 }

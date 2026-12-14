@@ -8,3 +8,5 @@ Explore API, and shows them on a map.
 - `flight-deals scan` does one scan and writes the static site to `site/`.
   `.github/workflows/scan.yml` runs it every 3 days and publishes to GitHub Pages.
 - Settings are in `data/config.json`. Fares are stored in `data/samples.jsonl`.
+- `flight-deals site` writes the static site from the stored fares, with no scan.
+  The workflow runs it on each push.
