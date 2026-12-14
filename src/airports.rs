@@ -1,0 +1,23 @@
+/// Home airports: code, city, latitude, longitude.
+pub const AIRPORTS: &[(&str, &str, f64, f64)] = &[
+    ("ATL", "Atlanta", 33.64, -84.43), ("AUS", "Austin", 30.19, -97.67),
+    ("BNA", "Nashville", 36.12, -86.68), ("BOS", "Boston", 42.36, -71.01),
+    ("BUF", "Buffalo", 42.94, -78.73), ("BWI", "Baltimore", 39.18, -76.67),
+    ("CLE", "Cleveland", 41.41, -81.85), ("CLT", "Charlotte", 35.21, -80.94),
+    ("CMH", "Columbus", 40.00, -82.89), ("CVG", "Cincinnati", 39.05, -84.66),
+    ("DCA", "Washington National", 38.85, -77.04), ("DEN", "Denver", 39.86, -104.67),
+    ("DFW", "Dallas-Fort Worth", 32.90, -97.04), ("DTW", "Detroit", 42.21, -83.35),
+    ("EWR", "Newark", 40.69, -74.17), ("FLL", "Fort Lauderdale", 26.07, -80.15),
+    ("IAD", "Washington Dulles", 38.95, -77.46), ("IAH", "Houston", 29.98, -95.34),
+    ("IND", "Indianapolis", 39.72, -86.29), ("JFK", "New York JFK", 40.64, -73.78),
+    ("LAS", "Las Vegas", 36.08, -115.15), ("LAX", "Los Angeles", 33.94, -118.41),
+    ("LGA", "New York LaGuardia", 40.78, -73.87), ("MCO", "Orlando", 28.43, -81.31),
+    ("MDW", "Chicago Midway", 41.79, -87.75), ("MIA", "Miami", 25.79, -80.29),
+    ("MSP", "Minneapolis", 44.88, -93.22), ("MSY", "New Orleans", 29.99, -90.26),
+    ("ORD", "Chicago O'Hare", 41.98, -87.90), ("PDX", "Portland", 45.59, -122.60),
+    ("PHL", "Philadelphia", 39.87, -75.24), ("PHX", "Phoenix", 33.43, -112.01),
+    ("PIT", "Pittsburgh", 40.49, -80.23), ("RDU", "Raleigh-Durham", 35.88, -78.79),
+    ("SAN", "San Diego", 32.73, -117.19), ("SEA", "Seattle", 47.45, -122.31),
+    ("SFO", "San Francisco", 37.62, -122.38), ("SLC", "Salt Lake City", 40.79, -111.98),
+    ("STL", "St. Louis", 38.75, -90.37), ("TPA", "Tampa", 27.98, -82.53),
+];

@@ -1,0 +1,41 @@
+{
+  "home": "PIT",
+  "areas": [
+    {
+      "name": "North America",
+      "kgmid": "/m/059g4",
+      "max_duration": 720,
+      "trip_lengths": null
+    },
+    {
+      "name": "Caribbean",
+      "kgmid": "/m/0261m",
+      "max_duration": 720,
+      "trip_lengths": null
+    },
+    {
+      "name": "Central America",
+      "kgmid": "/m/01tzh",
+      "max_duration": 720,
+      "trip_lengths": null
+    },
+    {
+      "name": "South America",
+      "kgmid": "/m/06n3y",
+      "max_duration": 960,
+      "trip_lengths": null
+    }
+  ],
+  "exclude_countries": [
+    "Canada"
+  ],
+  "months_ahead": 3,
+  "trip_lengths": [
+    2
+  ],
+  "stops": 2,
+  "max_extra_minutes": 210.0,
+  "scan_interval_hours": 72,
+  "good_ratio": 0.8,
+  "great_ratio": 0.65
+}

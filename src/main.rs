@@ -1,0 +1,510 @@
+use axum::{
+    extract::{Query, State},
+    response::Html,
+    routing::{get, post},
+    Json, Router,
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::HashMap,
+    fs,
+    io::Write,
+    sync::{Arc, Mutex},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+mod airports;
+use airports::AIRPORTS;
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default)]
+struct Config {
+    home: String,
+    areas: Vec<Area>,
+    exclude_countries: Vec<String>,
+    months_ahead: u32,
+    /// SerpApi `travel_duration`: 1 = weekend, 2 = one week, 3 = two weeks.
+    trip_lengths: Vec<u32>,
+    /// SerpApi `stops`: 1 = nonstop, 2 = one stop or fewer, 3 = two or fewer.
+    stops: u32,
+    /// Largest time above the estimated nonstop time, for a flight with stops.
+    max_extra_minutes: f64,
+    scan_interval_hours: u64,
+    good_ratio: f64,
+    great_ratio: f64,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Area {
+    name: String,
+    kgmid: String,
+    max_duration: u32,
+    /// Overrides `Config::trip_lengths` for this area.
+    #[serde(default)]
+    trip_lengths: Option<Vec<u32>>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        let area = |name: &str, kgmid: &str, max_duration, trip_lengths| Area {
+            name: name.into(),
+            kgmid: kgmid.into(),
+            max_duration,
+            trip_lengths,
+        };
+        Config {
+            home: "PIT".into(),
+            // Google returns only the most popular destinations of an area, so the
+            // small areas each need a search of their own.
+            areas: vec![
+                area("North America", "/m/059g4", 720, None),
+                area("Caribbean", "/m/0261m", 720, None),
+                area("Central America", "/m/01tzh", 720, None),
+                area("South America", "/m/06n3y", 960, None),
+            ],
+            exclude_countries: vec!["Canada".into()],
+            months_ahead: 3,
+            trip_lengths: vec![2],
+            stops: 2,
+            max_extra_minutes: 210.0,
+            scan_interval_hours: 72,
+            good_ratio: 0.80,
+            great_ratio: 0.65,
+        }
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Sample {
+    scanned_at: u64,
+    home: String,
+    dest_id: String,
+    name: String,
+    country: String,
+    lat: f64,
+    lon: f64,
+    airport: String,
+    start_date: String,
+    end_date: String,
+    price: f64,
+    duration_min: f64,
+    stops: u32,
+    airline: String,
+    trip: String,
+}
+
+#[derive(Deserialize)]
+struct ApiResponse {
+    error: Option<String>,
+    #[serde(default)]
+    destinations: Vec<ApiDest>,
+}
+
+#[derive(Deserialize)]
+struct ApiDest {
+    destination_id: Option<String>,
+    name: Option<String>,
+    country: Option<String>,
+    gps_coordinates: Option<Gps>,
+    destination_airport: Option<ApiAirport>,
+    start_date: Option<String>,
+    end_date: Option<String>,
+    flight_price: Option<f64>,
+    flight_duration: Option<f64>,
+    number_of_stops: Option<u32>,
+    airline: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Gps {
+    latitude: f64,
+    longitude: f64,
+}
+
+#[derive(Deserialize)]
+struct ApiAirport {
+    code: Option<String>,
+}
+
+fn parse_destinations(body: &str, home: &str, trip: &str, now: u64) -> Result<Vec<Sample>, String> {
+    let r: ApiResponse = serde_json::from_str(body).map_err(|e| format!("bad JSON: {e}"))?;
+    if let Some(e) = r.error {
+        return Err(e);
+    }
+    Ok(r.destinations
+        .into_iter()
+        .filter_map(|d| {
+            let gps = d.gps_coordinates?;
+            Some(Sample {
+                scanned_at: now,
+                home: home.into(),
+                dest_id: d.destination_id?,
+                name: d.name?,
+                country: d.country.unwrap_or_default(),
+                lat: gps.latitude,
+                lon: gps.longitude,
+                airport: d.destination_airport.and_then(|a| a.code).unwrap_or_default(),
+                start_date: d.start_date.unwrap_or_default(),
+                end_date: d.end_date.unwrap_or_default(),
+                price: d.flight_price?,
+                duration_min: d.flight_duration?,
+                stops: d.number_of_stops.unwrap_or(0),
+                airline: d.airline.unwrap_or_default(),
+                trip: trip.into(),
+            })
+        })
+        .collect())
+}
+
+#[derive(Default)]
+struct Shared {
+    config: Config,
+    samples: Vec<Sample>,
+    scanning: bool,
+    scan_requested: bool,
+    last_error: Option<String>,
+}
+
+type App = Arc<Mutex<Shared>>;
+
+const CONFIG_PATH: &str = "data/config.json";
+const SAMPLES_PATH: &str = "data/samples.jsonl";
+
+fn now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs()
+}
+
+fn api_key() -> Option<String> {
+    std::env::var("SERPAPI_KEY")
+        .ok()
+        .or_else(|| fs::read_to_string("data/serpapi_key").ok())
+        .map(|k| k.trim().to_string())
+        .filter(|k| !k.is_empty())
+}
+
+/// Calendar month (1-12) of a Unix time, UTC.
+fn month_of(unix: u64) -> u32 {
+    let z = (unix / 86400) as i64 + 719468;
+    let doe = z - z.div_euclid(146097) * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    (if mp < 10 { mp + 3 } else { mp - 9 }) as u32
+}
+
+fn miles(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
+    let (p1, p2) = (lat1.to_radians(), lat2.to_radians());
+    let a = ((p2 - p1) / 2.0).sin().powi(2)
+        + p1.cos() * p2.cos() * ((lon2 - lon1).to_radians() / 2.0).sin().powi(2);
+    3958.8 * 2.0 * a.sqrt().asin()
+}
+
+fn home_coords(code: &str) -> Option<(f64, f64)> {
+    AIRPORTS.iter().find(|a| a.0 == code).map(|a| (a.2, a.3))
+}
+
+fn trip_name(len: u32) -> &'static str {
+    match len {
+        1 => "weekend",
+        2 => "1 week",
+        _ => "2 weeks",
+    }
+}
+
+async fn scan(app: &App, key: &str) -> Result<usize, String> {
+    let cfg = app.lock().unwrap().config.clone();
+    let client = reqwest::Client::new();
+    let t = now();
+    let first_month = month_of(t);
+    let mut found = Vec::new();
+    for area in &cfg.areas {
+        for m in 0..cfg.months_ahead {
+            for &len in area.trip_lengths.as_ref().unwrap_or(&cfg.trip_lengths) {
+                let month = (first_month - 1 + m) % 12 + 1;
+                let body = client
+                    .get("https://serpapi.com/search")
+                    .query(&[
+                        ("engine", "google_travel_explore"),
+                        ("departure_id", &cfg.home),
+                        ("arrival_area_id", &area.kgmid),
+                        ("type", "1"),
+                        ("month", &month.to_string()),
+                        ("travel_duration", &len.to_string()),
+                        ("stops", &cfg.stops.to_string()),
+                        ("max_duration", &area.max_duration.to_string()),
+                        ("currency", "USD"),
+                        ("hl", "en"),
+                        ("gl", "us"),
+                        ("api_key", key),
+                    ])
+                    .timeout(Duration::from_secs(90))
+                    .send()
+                    .await
+                    .map_err(|e| e.without_url().to_string())?
+                    .text()
+                    .await
+                    .map_err(|e| e.without_url().to_string())?;
+                let trip = trip_name(len);
+                match parse_destinations(&body, &cfg.home, trip, t) {
+                    Ok(s) => found.extend(s),
+                    // SerpApi reports an empty result set as an error string.
+                    Err(e) if e.contains("hasn't returned any results") => {}
+                    Err(e) => return Err(format!("{} month {month} {trip}: {e}", area.name)),
+                }
+            }
+        }
+    }
+    let mut f = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(SAMPLES_PATH)
+        .map_err(|e| e.to_string())?;
+    for s in &found {
+        writeln!(f, "{}", serde_json::to_string(s).unwrap()).map_err(|e| e.to_string())?;
+    }
+    let n = found.len();
+    app.lock().unwrap().samples.extend(found);
+    Ok(n)
+}
+
+async fn scan_loop(app: App) {
+    let mut retry_after = 0;
+    loop {
+        let due = {
+            let s = app.lock().unwrap();
+            let last = s
+                .samples
+                .iter()
+                .filter(|x| x.home == s.config.home)
+                .map(|x| x.scanned_at)
+                .max()
+                .unwrap_or(0);
+            s.scan_requested
+                || (now() > retry_after && now() - last > s.config.scan_interval_hours * 3600)
+        };
+        if due {
+            if let Some(key) = api_key() {
+                {
+                    let mut s = app.lock().unwrap();
+                    s.scanning = true;
+                    s.scan_requested = false;
+                }
+                let r = scan(&app, &key).await;
+                let mut s = app.lock().unwrap();
+                s.scanning = false;
+                match &r {
+                    Ok(n) => println!("scan from {}: {n} fares", s.config.home),
+                    Err(e) => {
+                        eprintln!("scan failed: {e}");
+                        // Do not spend the search quota on a failure that repeats.
+                        retry_after = now() + 3600;
+                    }
+                }
+                s.last_error = r.err();
+            } else {
+                app.lock().unwrap().scan_requested = false;
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    }
+}
+
+#[derive(Serialize)]
+struct Deal {
+    #[serde(flatten)]
+    sample: Sample,
+    miles: f64,
+    expected: f64,
+    ratio: f64,
+    basis: &'static str,
+    level: &'static str,
+}
+
+fn median(v: &mut [f64]) -> f64 {
+    v.sort_by(|a, b| a.total_cmp(b));
+    let n = v.len();
+    if n % 2 == 1 { v[n / 2] } else { (v[n / 2 - 1] + v[n / 2]) / 2.0 }
+}
+
+fn deals(samples: &[Sample], cfg: &Config) -> Vec<Deal> {
+    let Some((hlat, hlon)) = home_coords(&cfg.home) else { return vec![] };
+    let ok = |s: &&Sample| {
+        s.home == cfg.home
+            && cfg.trip_lengths.iter().any(|&l| trip_name(l) == s.trip)
+            && !cfg.exclude_countries.contains(&s.country)
+            && (s.stops == 0
+                || s.duration_min - (40.0 + miles(hlat, hlon, s.lat, s.lon) / 8.0)
+                    <= cfg.max_extra_minutes)
+    };
+    let usable: Vec<&Sample> = samples.iter().filter(ok).collect();
+    let latest = usable.iter().map(|s| s.scanned_at).max().unwrap_or(0);
+    let mut best: HashMap<&str, &Sample> = HashMap::new();
+    let mut history: HashMap<&str, Vec<f64>> = HashMap::new();
+    for s in &usable {
+        history.entry(&s.dest_id).or_default().push(s.price);
+        if s.scanned_at == latest {
+            let e = best.entry(&s.dest_id).or_insert(s);
+            if s.price < e.price {
+                *e = s;
+            }
+        }
+    }
+    // Least-squares line of price against distance, across this scan's destinations.
+    let pts: Vec<(f64, f64)> =
+        best.values().map(|s| (miles(hlat, hlon, s.lat, s.lon), s.price)).collect();
+    let n = pts.len() as f64;
+    let (mx, my) = (pts.iter().map(|p| p.0).sum::<f64>() / n, pts.iter().map(|p| p.1).sum::<f64>() / n);
+    let sxx: f64 = pts.iter().map(|p| (p.0 - mx).powi(2)).sum();
+    let slope = if sxx > 0.0 { pts.iter().map(|p| (p.0 - mx) * (p.1 - my)).sum::<f64>() / sxx } else { 0.0 };
+
+    let mut out: Vec<Deal> = best
+        .into_values()
+        .map(|s| {
+            let d = miles(hlat, hlon, s.lat, s.lon);
+            let h = history.get_mut(s.dest_id.as_str()).unwrap();
+            // A destination's own history is the better baseline when it has enough fares.
+            let (expected, basis) = if h.len() >= 8 {
+                (median(h), "typical fare for this destination")
+            } else {
+                ((my + slope * (d - mx)).max(60.0), "fare for this distance")
+            };
+            let ratio = s.price / expected;
+            let level = if ratio <= cfg.great_ratio {
+                "great"
+            } else if ratio <= cfg.good_ratio {
+                "good"
+            } else {
+                "normal"
+            };
+            Deal { sample: s.clone(), miles: d, expected, ratio, basis, level }
+        })
+        .collect();
+    out.sort_by(|a, b| a.ratio.total_cmp(&b.ratio));
+    out
+}
+
+fn deals_json(s: &Shared, scan_url: Option<String>) -> serde_json::Value {
+    let d = deals(&s.samples, &s.config);
+    serde_json::json!({
+        "home": s.config.home,
+        "home_coords": home_coords(&s.config.home),
+        "scanned_at": d.iter().map(|x| x.sample.scanned_at).max(),
+        "scanning": s.scanning,
+        "has_key": api_key().is_some(),
+        "error": s.last_error,
+        "airports": AIRPORTS.iter().map(|a| (a.0, a.1)).collect::<Vec<_>>(),
+        "searches_per_scan": s.config.areas.iter().map(|a| a.trip_lengths.as_ref().unwrap_or(&s.config.trip_lengths).len() as u32).sum::<u32>() * s.config.months_ahead,
+        // Set on the static site, where a scan starts from this GitHub page.
+        "scan_url": scan_url,
+        "deals": d,
+    })
+}
+
+async fn api_deals(State(app): State<App>) -> Json<serde_json::Value> {
+    Json(deals_json(&app.lock().unwrap(), None))
+}
+
+async fn api_scan(State(app): State<App>) {
+    app.lock().unwrap().scan_requested = true;
+}
+
+async fn api_home(State(app): State<App>, Query(q): Query<HashMap<String, String>>) {
+    let Some(code) = q.get("code").filter(|c| home_coords(c).is_some()) else { return };
+    let mut s = app.lock().unwrap();
+    s.config.home = code.clone();
+    let _ = fs::write(CONFIG_PATH, serde_json::to_string_pretty(&s.config).unwrap());
+}
+
+#[tokio::main]
+async fn main() {
+    fs::create_dir_all("data").unwrap();
+    let config: Config = fs::read_to_string(CONFIG_PATH)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    fs::write(CONFIG_PATH, serde_json::to_string_pretty(&config).unwrap()).unwrap();
+    let samples = fs::read_to_string(SAMPLES_PATH)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect();
+    let app: App = Arc::new(Mutex::new(Shared { config, samples, ..Default::default() }));
+    if std::env::args().nth(1).as_deref() == Some("scan") {
+        // One scan, then write the static site. A failed scan keeps the last data
+        // on the site and exits with an error.
+        let r = match api_key() {
+            Some(key) => scan(&app, &key).await,
+            None => Err("no SerpApi key".into()),
+        };
+        let mut s = app.lock().unwrap();
+        s.last_error = r.as_ref().err().cloned();
+        let scan_url = std::env::var("GITHUB_REPOSITORY")
+            .ok()
+            .map(|repo| format!("https://github.com/{repo}/actions/workflows/scan.yml"));
+        fs::create_dir_all("site").unwrap();
+        fs::write("site/index.html", include_str!("../static/index.html")).unwrap();
+        fs::write("site/deals.json", deals_json(&s, scan_url).to_string()).unwrap();
+        match r {
+            Ok(n) => println!("scan from {}: {n} fares", s.config.home),
+            Err(e) => {
+                eprintln!("scan failed: {e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    tokio::spawn(scan_loop(app.clone()));
+    let router = Router::new()
+        .route("/", get(|| async { Html(include_str!("../static/index.html")) }))
+        .route("/deals.json", get(api_deals))
+        .route("/scan", post(api_scan))
+        .route("/home", post(api_home))
+        .with_state(app);
+    let addr = std::env::var("FLIGHT_DEALS_ADDR").unwrap_or_else(|_| "0.0.0.0:8737".into());
+    println!("flight-deals on http://{addr}");
+    axum::serve(tokio::net::TcpListener::bind(&addr).await.unwrap(), router).await.unwrap();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample(id: &str, lat: f64, lon: f64, price: f64, dur: f64, stops: u32) -> Sample {
+        Sample {
+            scanned_at: 1, home: "PIT".into(), dest_id: id.into(), name: id.into(),
+            country: "United States".into(), lat, lon, airport: String::new(),
+            start_date: String::new(), end_date: String::new(), price,
+            duration_min: dur, stops, airline: String::new(), trip: "1 week".into(),
+        }
+    }
+
+    #[test]
+    fn parses_documented_shape() {
+        let body = r#"{"destinations":[{"destination_id":"/m/0rh6k","name":"Orlando","country":"United States",
+            "gps_coordinates":{"latitude":28.54,"longitude":-81.38},"destination_airport":{"code":"MCO"},
+            "start_date":"2027-01-21","end_date":"2027-01-28","flight_price":98,"flight_duration":140,
+            "number_of_stops":0,"airline":"Spirit","airline_code":"NK"},{"name":"Hotel only"}]}"#;
+        let s = parse_destinations(body, "PIT", "1 week", 1).unwrap();
+        assert_eq!(s.len(), 1);
+        assert_eq!((s[0].airport.as_str(), s[0].price), ("MCO", 98.0));
+        assert!(parse_destinations(r#"{"error":"Invalid API key."}"#, "PIT", "", 1).is_err());
+    }
+
+    #[test]
+    fn marks_cheap_fare_and_drops_long_layover() {
+        let mut v = vec![
+            sample("orlando", 28.5, -81.4, 250.0, 140.0, 0),
+            sample("denver", 39.7, -105.0, 350.0, 220.0, 0),
+            sample("miami", 25.8, -80.2, 280.0, 165.0, 0),
+            sample("seattle", 47.6, -122.3, 500.0, 320.0, 0),
+            sample("vegas", 36.1, -115.2, 120.0, 270.0, 0),
+            sample("phoenix", 33.4, -112.0, 90.0, 900.0, 1),
+        ];
+        v[5].scanned_at = 1;
+        let d = deals(&v, &Config::default());
+        assert_eq!(d[0].sample.dest_id, "vegas");
+        assert_eq!(d[0].level, "great");
+        assert!(d.iter().all(|x| x.sample.dest_id != "phoenix"));
+        assert_eq!(month_of(1797206400), 12);
+    }
+}

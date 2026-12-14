@@ -1,0 +1,5 @@
+target/
+site/
+data/serpapi_key
+data/server.log
+data/server.pid
