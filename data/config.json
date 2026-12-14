@@ -35,7 +35,7 @@
   ],
   "stops": 2,
   "max_extra_minutes": 210.0,
-  "scan_interval_hours": 72,
+  "scan_interval_hours": 96,
   "good_ratio": 0.8,
   "great_ratio": 0.65
 }
