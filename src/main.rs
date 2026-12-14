@@ -68,7 +68,7 @@ impl Default for Config {
             trip_lengths: vec![2],
             stops: 2,
             max_extra_minutes: 210.0,
-            scan_interval_hours: 96,
+            scan_interval_hours: 72,
             good_ratio: 0.80,
             great_ratio: 0.65,
         }
