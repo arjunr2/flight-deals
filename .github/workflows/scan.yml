@@ -1,7 +1,7 @@
 name: Scan fares
 on:
   schedule:
-    - cron: "17 11 */3 * *"
+    - cron: "17 11 */4 * *"
   workflow_dispatch:
   # A code or settings change publishes the page again from the stored fares, with no scan.
   push:

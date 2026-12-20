@@ -5,13 +5,19 @@
       "name": "North America",
       "kgmid": "/m/059g4",
       "max_duration": 720,
-      "trip_lengths": null
+      "trip_lengths": [
+        1,
+        2
+      ]
     },
     {
       "name": "Caribbean",
       "kgmid": "/m/0261m",
       "max_duration": 720,
-      "trip_lengths": null
+      "trip_lengths": [
+        1,
+        2
+      ]
     },
     {
       "name": "Central America",
@@ -26,6 +32,22 @@
       "trip_lengths": null
     }
   ],
+  "places": [
+    {
+      "name": "Mérida",
+      "country": "Mexico",
+      "airport": "MID",
+      "lat": 20.937,
+      "lon": -89.658
+    },
+    {
+      "name": "Puerto Escondido",
+      "country": "Mexico",
+      "airport": "PXM",
+      "lat": 15.877,
+      "lon": -97.089
+    }
+  ],
   "exclude_countries": [
     "Canada"
   ],
@@ -35,7 +57,7 @@
   ],
   "stops": 2,
   "max_extra_minutes": 210.0,
-  "scan_interval_hours": 72,
+  "scan_interval_hours": 96,
   "good_ratio": 0.8,
   "great_ratio": 0.65
 }

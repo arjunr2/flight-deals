@@ -28,6 +28,7 @@
 <header>
   <h1>Flight deals from</h1>
   <select id="home"></select>
+  <select id="view"></select>
   <button id="scan">Scan now</button>
   <label><input type="checkbox" id="only"> Deals only</label>
   <span><span class="dot great"></span>very good deal <span class="dot good" style="margin-left:8px"></span>good deal <span class="dot normal" style="margin-left:8px"></span>other fare</span>
@@ -69,12 +70,14 @@ async function load() {
     : r.scanned_at ? 'Last scan: ' + new Date(r.scanned_at * 1000).toLocaleString() : 'No scan yet.';
   document.getElementById('scan').title = `One scan uses ${r.searches_per_scan} SerpApi searches.`;
   const only = document.getElementById('only').checked;
-  const deals = r.deals.filter(d => !only || d.level !== 'normal');
+  const vsel = document.getElementById('view');
+  if (!vsel.options.length) vsel.innerHTML = r.views.map(v => `<option value="${v.id}">${esc(v.label)}</option>`).join('');
+  const deals = r.views.find(v => v.id === vsel.value).deals.filter(d => !only || d.level !== 'normal');
   layer.clearLayers();
   if (r.home_coords) L.marker(r.home_coords).bindTooltip(r.home).addTo(layer);
   // Draw the best deals last so that they are on top.
   for (const d of [...deals].reverse()) {
-    const text = `<b>${esc(d.name)}</b>, ${esc(d.country)}<br>$${d.price} round trip, ${d.trip}<br>`
+    const text = `<b>${esc(d.name)}</b>, ${esc(d.country)}<br>$${d.price} round trip, ${d.nights} nights<br>`
       + `${d.start_date} to ${d.end_date}<br>${esc(d.airline)}, ${d.stops ? d.stops + ' stop' : 'nonstop'}, ${hm(d.duration_min)}<br>`
       + `${Math.round((1 - d.ratio) * 100)}% below the ${d.basis} ($${Math.round(d.expected)})<br>`
       + `<a href="${link(d, r.home)}" target="_blank" rel="noopener">Open in Google Flights</a>`;
@@ -86,13 +89,14 @@ async function load() {
   document.getElementById('rows').innerHTML = deals.map(d => `<tr>
     <td><span class="dot ${d.level}"></span><a href="${link(d, r.home)}" target="_blank" rel="noopener">${esc(d.name)}</a><br><small>${esc(d.country)}</small></td>
     <td class="n">$${d.price}<br><small>${d.ratio < 1 ? Math.round((1 - d.ratio) * 100) + '% below' : Math.round((d.ratio - 1) * 100) + '% above'}</small></td>
-    <td class="n">${d.start_date.slice(5)} to ${d.end_date.slice(5)}<br><small>${d.trip}</small></td>
+    <td class="n">${d.start_date.slice(5)} to ${d.end_date.slice(5)}<br><small>${d.nights} nights</small></td>
     <td>${esc(d.airline)}<br><small>${d.stops ? d.stops + ' stop' : 'nonstop'}, ${hm(d.duration_min)}</small></td></tr>`).join('');
 }
 document.getElementById('scan').onclick = async () => {
   if (scanUrl) { window.open(scanUrl, '_blank', 'noopener'); return; }
   await fetch('scan', { method: 'POST' }); setTimeout(load, 500); };
 document.getElementById('only').onchange = load;
+document.getElementById('view').onchange = load;
 document.getElementById('home').onchange = async e => { await fetch('home?code=' + e.target.value, { method: 'POST' }); load(); };
 load();
 setInterval(load, 15000);

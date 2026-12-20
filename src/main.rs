@@ -21,6 +21,8 @@ use airports::AIRPORTS;
 struct Config {
     home: String,
     areas: Vec<Area>,
+    /// Single destinations that the area searches do not return.
+    places: Vec<Place>,
     exclude_countries: Vec<String>,
     /// Only trips that start within this many weeks are scanned and shown.
     weeks_ahead: u64,
@@ -45,6 +47,15 @@ struct Area {
     trip_lengths: Option<Vec<u32>>,
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+struct Place {
+    name: String,
+    country: String,
+    airport: String,
+    lat: f64,
+    lon: f64,
+}
+
 impl Default for Config {
     fn default() -> Self {
         let area = |name: &str, kgmid: &str, max_duration, trip_lengths| Area {
@@ -58,17 +69,21 @@ impl Default for Config {
             // Google returns only the most popular destinations of an area, so the
             // small areas each need a search of their own.
             areas: vec![
-                area("North America", "/m/059g4", 720, None),
-                area("Caribbean", "/m/0261m", 720, None),
+                area("North America", "/m/059g4", 720, Some(vec![1, 2])),
+                area("Caribbean", "/m/0261m", 720, Some(vec![1, 2])),
                 area("Central America", "/m/01tzh", 720, None),
                 area("South America", "/m/06n3y", 960, None),
+            ],
+            places: vec![
+                Place { name: "Mérida".into(), country: "Mexico".into(), airport: "MID".into(), lat: 20.937, lon: -89.658 },
+                Place { name: "Puerto Escondido".into(), country: "Mexico".into(), airport: "PXM".into(), lat: 15.877, lon: -97.089 },
             ],
             exclude_countries: vec!["Canada".into()],
             weeks_ahead: 8,
             trip_lengths: vec![2],
             stops: 2,
             max_extra_minutes: 210.0,
-            scan_interval_hours: 72,
+            scan_interval_hours: 96,
             good_ratio: 0.80,
             great_ratio: 0.65,
         }
@@ -157,6 +172,58 @@ fn parse_destinations(body: &str, home: &str, trip: &str, now: u64) -> Result<Ve
         .collect())
 }
 
+#[derive(Deserialize)]
+struct PlaceResponse {
+    error: Option<String>,
+    start_date: Option<String>,
+    end_date: Option<String>,
+    #[serde(default)]
+    flights: Vec<PlaceFlight>,
+}
+
+#[derive(Deserialize)]
+struct PlaceFlight {
+    price: Option<f64>,
+    duration: Option<f64>,
+    number_of_stops: Option<u32>,
+    airline: Option<String>,
+}
+
+/// The cheapest flight to one place that has no more than `max_stops` stops.
+fn parse_place(body: &str, place: &Place, max_stops: u32, home: &str, trip: &str, now: u64) -> Result<Option<Sample>, String> {
+    let r: PlaceResponse = serde_json::from_str(body).map_err(|e| format!("bad JSON: {e}"))?;
+    if let Some(e) = r.error {
+        return Err(e);
+    }
+    let (Some(start_date), Some(end_date)) = (r.start_date, r.end_date) else { return Ok(None) };
+    Ok(r.flights
+        .into_iter()
+        .filter(|f| f.number_of_stops.unwrap_or(0) <= max_stops)
+        .filter_map(|f| Some((f.price?, f.duration?, f)))
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(price, duration_min, f)| Sample {
+            scanned_at: now,
+            home: home.into(),
+            dest_id: format!("airport:{}", place.airport),
+            name: place.name.clone(),
+            country: place.country.clone(),
+            lat: place.lat,
+            lon: place.lon,
+            airport: place.airport.clone(),
+            start_date,
+            end_date,
+            price,
+            duration_min,
+            stops: f.number_of_stops.unwrap_or(0),
+            airline: f.airline.unwrap_or_default(),
+            trip: trip.into(),
+        }))
+}
+
+fn no_results(error: &str) -> bool {
+    error.contains("hasn't returned any results") || error.contains("Empty results")
+}
+
 #[derive(Default)]
 struct Shared {
     config: Config,
@@ -233,38 +300,55 @@ async fn scan(app: &App, key: &str) -> Result<usize, String> {
     let t = now();
     let months = months_in_window(t, cfg.weeks_ahead);
     let mut found = Vec::new();
+    let search = |params: Vec<(&'static str, String)>| {
+        let request = client
+            .get("https://serpapi.com/search")
+            .query(&[("engine", "google_travel_explore"), ("departure_id", &cfg.home), ("type", "1")])
+            .query(&[("currency", "USD"), ("hl", "en"), ("gl", "us"), ("api_key", key)])
+            .query(&params)
+            .timeout(Duration::from_secs(90));
+        async move {
+            let r = request.send().await.map_err(|e| e.without_url().to_string())?;
+            r.text().await.map_err(|e| e.without_url().to_string())
+        }
+    };
     for area in &cfg.areas {
         for &month in &months {
             for &len in area.trip_lengths.as_ref().unwrap_or(&cfg.trip_lengths) {
-                let body = client
-                    .get("https://serpapi.com/search")
-                    .query(&[
-                        ("engine", "google_travel_explore"),
-                        ("departure_id", &cfg.home),
-                        ("arrival_area_id", &area.kgmid),
-                        ("type", "1"),
-                        ("month", &month.to_string()),
-                        ("travel_duration", &len.to_string()),
-                        ("stops", &cfg.stops.to_string()),
-                        ("max_duration", &area.max_duration.to_string()),
-                        ("currency", "USD"),
-                        ("hl", "en"),
-                        ("gl", "us"),
-                        ("api_key", key),
-                    ])
-                    .timeout(Duration::from_secs(90))
-                    .send()
-                    .await
-                    .map_err(|e| e.without_url().to_string())?
-                    .text()
-                    .await
-                    .map_err(|e| e.without_url().to_string())?;
+                let body = search(vec![
+                    ("arrival_area_id", area.kgmid.clone()),
+                    ("month", month.to_string()),
+                    ("travel_duration", len.to_string()),
+                    ("stops", cfg.stops.to_string()),
+                    ("max_duration", area.max_duration.to_string()),
+                ])
+                .await?;
                 let trip = trip_name(len);
                 match parse_destinations(&body, &cfg.home, trip, t) {
                     Ok(s) => found.extend(s),
                     // SerpApi reports an empty result set as an error string.
-                    Err(e) if e.contains("hasn't returned any results") => {}
+                    Err(e) if no_results(&e) => {}
                     Err(e) => return Err(format!("{} month {month} {trip}: {e}", area.name)),
+                }
+            }
+        }
+    }
+    for place in &cfg.places {
+        for &month in &months {
+            for &len in &cfg.trip_lengths {
+                // With the stops and time filters, SerpApi returns no result for a
+                // single destination, so the stops limit is applied here.
+                let body = search(vec![
+                    ("arrival_id", place.airport.clone()),
+                    ("month", month.to_string()),
+                    ("travel_duration", len.to_string()),
+                ])
+                .await?;
+                let trip = trip_name(len);
+                match parse_place(&body, place, cfg.stops.saturating_sub(1), &cfg.home, trip, t) {
+                    Ok(s) => found.extend(s),
+                    Err(e) if no_results(&e) => {}
+                    Err(e) => return Err(format!("{} month {month} {trip}: {e}", place.name)),
                 }
             }
         }
@@ -328,11 +412,40 @@ async fn scan_loop(app: App) {
 struct Deal {
     #[serde(flatten)]
     sample: Sample,
+    nights: Option<i64>,
     miles: f64,
     expected: f64,
     ratio: f64,
     basis: &'static str,
     level: &'static str,
+}
+
+/// Days from 1970-01-01 of an ISO date.
+fn day_number(date: &str) -> Option<i64> {
+    let mut p = date.split('-').map(|x| x.parse::<i64>().ok());
+    let (y, m, d) = (p.next()??, p.next()??, p.next()??);
+    let y = if m <= 2 { y - 1 } else { y };
+    let (era, mp) = (y.div_euclid(400), (m + 9) % 12);
+    let yoe = y - era * 400;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + (153 * mp + 2) / 5 + d - 1;
+    Some(era * 146097 + doe - 719468)
+}
+
+fn nights(s: &Sample) -> Option<i64> {
+    Some(day_number(&s.end_date)? - day_number(&s.start_date)?)
+}
+
+/// Page views by trip length. Google's flexible searches return 1 to 4 nights for a
+/// weekend and 6 to 9 nights for one week.
+const VIEWS: &[(&str, &str)] =
+    &[("week", "About 1 week (6 to 9 nights)"), ("short", "Under 4 nights"), ("mid", "4 to 7 nights")];
+
+fn in_view(view: &str, s: &Sample) -> bool {
+    match view {
+        "week" => s.trip == "1 week",
+        "short" => nights(s).is_some_and(|n| n < 4),
+        _ => nights(s).is_some_and(|n| (4..=7).contains(&n)),
+    }
 }
 
 fn median(v: &mut [f64]) -> f64 {
@@ -341,19 +454,19 @@ fn median(v: &mut [f64]) -> f64 {
     if n % 2 == 1 { v[n / 2] } else { (v[n / 2 - 1] + v[n / 2]) / 2.0 }
 }
 
-fn deals(samples: &[Sample], cfg: &Config, now: u64) -> Vec<Deal> {
+fn deals(samples: &[Sample], cfg: &Config, now: u64, view: &str) -> Vec<Deal> {
     let (first, last) = (iso_date(now), iso_date(now + cfg.weeks_ahead * 7 * 86400));
     let Some((hlat, hlon)) = home_coords(&cfg.home) else { return vec![] };
     let ok = |s: &&Sample| {
         s.home == cfg.home
-            && cfg.trip_lengths.iter().any(|&l| trip_name(l) == s.trip)
+            && in_view(view, s)
             && !cfg.exclude_countries.contains(&s.country)
             && (s.stops == 0
                 || s.duration_min - (40.0 + miles(hlat, hlon, s.lat, s.lon) / 8.0)
                     <= cfg.max_extra_minutes)
     };
     let usable: Vec<&Sample> = samples.iter().filter(ok).collect();
-    let latest = usable.iter().map(|s| s.scanned_at).max().unwrap_or(0);
+    let latest = samples.iter().filter(|s| s.home == cfg.home).map(|s| s.scanned_at).max().unwrap_or(0);
     let mut best: HashMap<&str, &Sample> = HashMap::new();
     let mut history: HashMap<&str, Vec<f64>> = HashMap::new();
     for s in &usable {
@@ -393,7 +506,7 @@ fn deals(samples: &[Sample], cfg: &Config, now: u64) -> Vec<Deal> {
             } else {
                 "normal"
             };
-            Deal { sample: s.clone(), miles: d, expected, ratio, basis, level }
+            Deal { sample: s.clone(), nights: nights(s), miles: d, expected, ratio, basis, level }
         })
         .collect();
     out.sort_by(|a, b| a.ratio.total_cmp(&b.ratio));
@@ -401,20 +514,26 @@ fn deals(samples: &[Sample], cfg: &Config, now: u64) -> Vec<Deal> {
 }
 
 fn deals_json(s: &Shared, scan_url: Option<String>) -> serde_json::Value {
-    let d = deals(&s.samples, &s.config, now());
+    let t = now();
+    let views: Vec<_> = VIEWS
+        .iter()
+        .map(|(id, label)| serde_json::json!({ "id": id, "label": label, "deals": deals(&s.samples, &s.config, t, id) }))
+        .collect();
+    let months = months_in_window(t, s.config.weeks_ahead).len();
     serde_json::json!({
         "home": s.config.home,
         "home_coords": home_coords(&s.config.home),
-        "scanned_at": d.iter().map(|x| x.sample.scanned_at).max(),
+        "scanned_at": s.samples.iter().filter(|x| x.home == s.config.home).map(|x| x.scanned_at).max(),
         "scanning": s.scanning,
         "has_key": api_key().is_some(),
         "error": s.last_error,
         "airports": AIRPORTS.iter().map(|a| (a.0, a.1)).collect::<Vec<_>>(),
-        "searches_per_scan": s.config.areas.iter().map(|a| a.trip_lengths.as_ref().unwrap_or(&s.config.trip_lengths).len()).sum::<usize>() * months_in_window(now(), s.config.weeks_ahead).len(),
+        "searches_per_scan": (s.config.areas.iter().map(|a| a.trip_lengths.as_ref().unwrap_or(&s.config.trip_lengths).len()).sum::<usize>()
+            + s.config.places.len() * s.config.trip_lengths.len()) * months,
         // Set on the static site, where a scan starts from this GitHub page.
         "scan_url": scan_url,
         "weeks_ahead": s.config.weeks_ahead,
-        "deals": d,
+        "views": views,
     })
 }
 
@@ -524,10 +643,19 @@ mod tests {
         v[5].scanned_at = 1;
         v.push(sample("late", 30.0, -90.0, 10.0, 150.0, 0));
         v[6].start_date = "1970-03-15".into();
-        let d = deals(&v, &Config::default(), 0);
+        let d = deals(&v, &Config::default(), 0, "week");
         assert_eq!(d[0].sample.dest_id, "vegas");
         assert_eq!(d[0].level, "great");
         assert!(d.iter().all(|x| x.sample.dest_id != "phoenix" && x.sample.dest_id != "late"));
+        let mut short = sample("short", 30.0, -90.0, 10.0, 150.0, 0);
+        short.end_date = "1970-01-23".into();
+        assert!(in_view("short", &short) && !in_view("mid", &short));
+        let body = r#"{"start_date":"2027-01-07","end_date":"2027-01-13","flights":[
+            {"price":500,"duration":900,"number_of_stops":2,"airline":"X"},
+            {"price":730,"duration":423,"number_of_stops":1,"airline":"American"}]}"#;
+        let place = &Config::default().places[0];
+        let s = parse_place(body, place, 1, "PIT", "1 week", 1).unwrap().unwrap();
+        assert_eq!((s.price, s.dest_id.as_str(), nights(&s)), (730.0, "airport:MID", Some(6)));
         assert_eq!(iso_date(1797206400), "2026-12-14");
         assert_eq!(months_in_window(1797206400, 8), vec![12, 1, 2]);
     }
