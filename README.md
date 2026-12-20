@@ -1,5 +1,7 @@
 # flight-deals
 
+Live page: https://arjunr2.github.io/flight-deals/
+
 Finds cheap round-trip fares from a home airport with the SerpApi Google Travel
 Explore API, and shows them on a map.
 
