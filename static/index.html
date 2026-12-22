@@ -21,6 +21,8 @@
   .dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 6px; }
   .great { background: #1a9641; } .good { background: #e6a700; } .normal { background: #2b7bba; }
   small { color: #666; }
+  .nobag { width: 15px; height: 15px; vertical-align: -3px; fill: none; stroke: #555; stroke-width: 1.5; stroke-linecap: round; }
+  .nobag .strike { stroke: #c0392b; stroke-width: 2; }
   table.opt td { padding: 2px 6px; border: 0; font-size: 12px; }
   table.opt tr.cur td { font-weight: 600; }
   details summary { cursor: pointer; color: #555; font-size: 12px; }
@@ -34,7 +36,7 @@
   <select id="view"></select>
   <button id="scan">Scan now</button>
   <label><input type="checkbox" id="only"> Deals only</label>
-  <span><span class="dot great"></span>very good deal <span class="dot good" style="margin-left:8px"></span>good deal <span class="dot normal" style="margin-left:8px"></span>other fare</span>
+  <span><span class="dot great"></span>very good deal <span class="dot good" style="margin-left:8px"></span>good deal <span class="dot normal" style="margin-left:8px"></span>other fare <span id="baglegend" style="margin-left:8px"></span></span>
   <span id="window"></span>
   <span id="status"></span>
 </header>
@@ -49,12 +51,15 @@ L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',
 const layer = L.layerGroup().addTo(map);
 const color = { great: '#1a9641', good: '#e6a700', normal: '#2b7bba' };
 const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
-const bag = { yes: 'carry-on included', no: 'carry-on costs extra', unknown: 'carry-on not known' };
+// Shown only when the fare probably does not include a carry-on bag (an estimate from the airline).
+const noBag = '<svg class="nobag" viewBox="0 0 20 20" role="img" aria-label="Carry-on bag not included"><title>Carry-on bag not included (estimate from the airline)</title>'
+  + '<rect x="4.5" y="6.5" width="11" height="10" rx="1.5"/><path d="M8 6.5V4h4v2.5M7.5 16.5V18M12.5 16.5V18"/><path class="strike" d="M2.5 17.5L17.5 2.5"/></svg>';
+const bag = c => c === 'no' ? noBag : '';
 // The other stored trips to a destination, grouped by length.
 function options(d, scannedAt) {
   const rows = d.options.map(o => `<tr${o.start_date === d.start_date && o.end_date === d.end_date ? ' class="cur"' : ''}>
     <td class="n">${o.nights} nights</td><td class="n">${o.start_date.slice(5)} to ${o.end_date.slice(5)}</td><td class="n">$${o.price}</td>
-    <td>${esc(o.airline)}${o.stops ? ', ' + o.stops + ' stop' : ''}<br><small>${bag[o.carry_on]}${o.scanned_at < scannedAt ? ', from an older scan' : ''}</small></td></tr>`).join('');
+    <td>${esc(o.airline)}${o.stops ? ', ' + o.stops + ' stop' : ''} ${bag(o.carry_on)}${o.scanned_at < scannedAt ? '<br><small>from an older scan</small>' : ''}</td></tr>`).join('');
   return `<table class="opt">${rows}</table>`;
 }
 const hm = m => Math.floor(m / 60) + 'h ' + String(Math.round(m % 60)).padStart(2, '0') + 'm';
@@ -93,8 +98,7 @@ async function load() {
   // Draw the best deals last so that they are on top.
   for (const d of [...deals].reverse()) {
     const text = `<b>${esc(d.name)}</b>, ${esc(d.country)}<br>$${d.price} round trip, ${d.nights} nights<br>`
-      + `${d.start_date} to ${d.end_date}<br>${esc(d.airline)}, ${d.stops ? d.stops + ' stop' : 'nonstop'}, ${hm(d.duration_min)}<br>`
-      + `${bag[d.carry_on]} (estimate from the airline)<br>`
+      + `${d.start_date} to ${d.end_date}<br>${esc(d.airline)} ${bag(d.carry_on)}, ${d.stops ? d.stops + ' stop' : 'nonstop'}, ${hm(d.duration_min)}<br>`
       + `${Math.round((1 - d.ratio) * 100)}% below the ${d.basis} ($${Math.round(d.expected)})<br>`
       + `<a href="${link(d, r.home)}" target="_blank" rel="noopener">Open in Google Flights</a>`
       + (d.options.length > 1 ? `<br><b>All trips found (at most 3 for each length)</b>${options(d, r.scanned_at)}` : '');
@@ -107,7 +111,7 @@ async function load() {
     <td><span class="dot ${d.level}"></span><a href="${link(d, r.home)}" target="_blank" rel="noopener">${esc(d.name)}</a><br><small>${esc(d.country)}</small></td>
     <td class="n">$${d.price}<br><small>${d.ratio < 1 ? Math.round((1 - d.ratio) * 100) + '% below' : Math.round((d.ratio - 1) * 100) + '% above'}</small></td>
     <td class="n">${d.start_date.slice(5)} to ${d.end_date.slice(5)}<br><small>${d.nights} nights</small></td>
-    <td>${esc(d.airline)}<br><small>${d.stops ? d.stops + ' stop' : 'nonstop'}, ${hm(d.duration_min)}<br>${bag[d.carry_on]}</small></td></tr>`
+    <td>${esc(d.airline)} ${bag(d.carry_on)}<br><small>${d.stops ? d.stops + ' stop' : 'nonstop'}, ${hm(d.duration_min)}</small></td></tr>`
     + (d.options.length > 1 ? `<tr><td colspan="4"><details><summary>${d.options.length} trips found</summary>${options(d, r.scanned_at)}</details></td></tr>` : '')).join('');
 }
 document.getElementById('scan').onclick = async () => {
@@ -116,6 +120,7 @@ document.getElementById('scan').onclick = async () => {
 document.getElementById('only').onchange = load;
 document.getElementById('view').onchange = load;
 document.getElementById('home').onchange = async e => { await fetch('home?code=' + e.target.value, { method: 'POST' }); load(); };
+document.getElementById('baglegend').innerHTML = noBag + ' no carry-on';
 load();
 setInterval(load, 15000);
 </script>
