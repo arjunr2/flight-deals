@@ -21,6 +21,9 @@
   .dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 6px; }
   .great { background: #1a9641; } .good { background: #e6a700; } .normal { background: #2b7bba; }
   small { color: #666; }
+  table.opt td { padding: 2px 6px; border: 0; font-size: 12px; }
+  table.opt tr.cur td { font-weight: 600; }
+  details summary { cursor: pointer; color: #555; font-size: 12px; }
   @media (max-width: 800px) { main { flex-direction: column; } #list { width: auto; border-left: 0; flex: 1; } }
 </style>
 </head>
@@ -46,13 +49,25 @@ L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',
 const layer = L.layerGroup().addTo(map);
 const color = { great: '#1a9641', good: '#e6a700', normal: '#2b7bba' };
 const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+const bag = { yes: 'carry-on included', no: 'carry-on costs extra', unknown: 'carry-on not known' };
+// The other stored trips to a destination, grouped by length.
+function options(d, scannedAt) {
+  const rows = d.options.map(o => `<tr${o.start_date === d.start_date && o.end_date === d.end_date ? ' class="cur"' : ''}>
+    <td class="n">${o.nights} nights</td><td class="n">${o.start_date.slice(5)} to ${o.end_date.slice(5)}</td><td class="n">$${o.price}</td>
+    <td>${esc(o.airline)}${o.stops ? ', ' + o.stops + ' stop' : ''}<br><small>${bag[o.carry_on]}${o.scanned_at < scannedAt ? ', from an older scan' : ''}</small></td></tr>`).join('');
+  return `<table class="opt">${rows}</table>`;
+}
 const hm = m => Math.floor(m / 60) + 'h ' + String(Math.round(m % 60)).padStart(2, '0') + 'm';
 const link = (d, home) => 'https://www.google.com/travel/flights?q=' + encodeURIComponent(
   `Flights from ${home} to ${d.airport || d.name} on ${d.start_date} through ${d.end_date}`);
-let filled = false, scanUrl = null;
+let filled = false, scanUrl = null, lastKey = null;
 
 async function load() {
-  const r = await (await fetch('deals.json', { cache: 'no-store' })).json();
+  const body = await (await fetch('deals.json', { cache: 'no-store' })).text();
+  const key = body + document.getElementById('view').value + document.getElementById('only').checked;
+  if (key === lastKey) return;
+  lastKey = key;
+  const r = JSON.parse(body);
   const sel = document.getElementById('home');
   if (!filled) {
     sel.innerHTML = r.airports.map(a => `<option value="${a[0]}">${a[0]} ${esc(a[1])}</option>`).join('');
@@ -79,18 +94,21 @@ async function load() {
   for (const d of [...deals].reverse()) {
     const text = `<b>${esc(d.name)}</b>, ${esc(d.country)}<br>$${d.price} round trip, ${d.nights} nights<br>`
       + `${d.start_date} to ${d.end_date}<br>${esc(d.airline)}, ${d.stops ? d.stops + ' stop' : 'nonstop'}, ${hm(d.duration_min)}<br>`
+      + `${bag[d.carry_on]} (estimate from the airline)<br>`
       + `${Math.round((1 - d.ratio) * 100)}% below the ${d.basis} ($${Math.round(d.expected)})<br>`
-      + `<a href="${link(d, r.home)}" target="_blank" rel="noopener">Open in Google Flights</a>`;
+      + `<a href="${link(d, r.home)}" target="_blank" rel="noopener">Open in Google Flights</a>`
+      + (d.options.length > 1 ? `<br><b>All trips found (at most 3 for each length)</b>${options(d, r.scanned_at)}` : '');
     L.circleMarker([d.lat, d.lon], {
       radius: d.level === 'great' ? 9 : d.level === 'good' ? 7 : 5,
       color: '#fff', weight: 1, fillColor: color[d.level], fillOpacity: d.level === 'normal' ? 0.85 : 0.95,
-    }).bindPopup(text).addTo(layer);
+    }).bindPopup(text, { maxWidth: 380, maxHeight: 360 }).addTo(layer);
   }
   document.getElementById('rows').innerHTML = deals.map(d => `<tr>
     <td><span class="dot ${d.level}"></span><a href="${link(d, r.home)}" target="_blank" rel="noopener">${esc(d.name)}</a><br><small>${esc(d.country)}</small></td>
     <td class="n">$${d.price}<br><small>${d.ratio < 1 ? Math.round((1 - d.ratio) * 100) + '% below' : Math.round((d.ratio - 1) * 100) + '% above'}</small></td>
     <td class="n">${d.start_date.slice(5)} to ${d.end_date.slice(5)}<br><small>${d.nights} nights</small></td>
-    <td>${esc(d.airline)}<br><small>${d.stops ? d.stops + ' stop' : 'nonstop'}, ${hm(d.duration_min)}</small></td></tr>`).join('');
+    <td>${esc(d.airline)}<br><small>${d.stops ? d.stops + ' stop' : 'nonstop'}, ${hm(d.duration_min)}<br>${bag[d.carry_on]}</small></td></tr>`
+    + (d.options.length > 1 ? `<tr><td colspan="4"><details><summary>${d.options.length} trips found</summary>${options(d, r.scanned_at)}</details></td></tr>` : '')).join('');
 }
 document.getElementById('scan').onclick = async () => {
   if (scanUrl) { window.open(scanUrl, '_blank', 'noopener'); return; }

@@ -418,7 +418,40 @@ struct Deal {
     ratio: f64,
     basis: &'static str,
     level: &'static str,
+    carry_on: &'static str,
+    options: Vec<TripOption>,
 }
+
+/// One stored trip to a destination, of any length.
+#[derive(Serialize)]
+struct TripOption {
+    nights: i64,
+    start_date: String,
+    end_date: String,
+    price: f64,
+    airline: String,
+    stops: u32,
+    carry_on: &'static str,
+    scanned_at: u64,
+}
+
+/// Whether the cheapest fare of an airline usually includes a carry-on bag. An
+/// estimate from the airline name: the Explore search does not report bags.
+fn carry_on(airline: &str) -> &'static str {
+    const NO: &[&str] = &["Allegiant", "Breeze", "Frontier", "Spirit", "United", "Avelo", "Sun Country", "Volaris", "Viva", "Avianca", "Arajet", "Flair"];
+    const YES: &[&str] = &["American", "Delta", "JetBlue", "Southwest", "Alaska", "Hawaiian", "Copa", "Aeromexico"];
+    if NO.iter().any(|a| airline.contains(a)) {
+        "no"
+    } else if !airline.is_empty() && airline.split(" and ").all(|part| YES.contains(&part.trim())) {
+        "yes"
+    } else {
+        "unknown"
+    }
+}
+
+const OPTIONS_PER_LENGTH: usize = 3;
+/// Trips from scans older than this are not offered as options.
+const OPTION_MAX_AGE: u64 = 9 * 86400;
 
 /// Days from 1970-01-01 of an ISO date.
 fn day_number(date: &str) -> Option<i64> {
@@ -457,15 +490,48 @@ fn median(v: &mut [f64]) -> f64 {
 fn deals(samples: &[Sample], cfg: &Config, now: u64, view: &str) -> Vec<Deal> {
     let (first, last) = (iso_date(now), iso_date(now + cfg.weeks_ahead * 7 * 86400));
     let Some((hlat, hlon)) = home_coords(&cfg.home) else { return vec![] };
-    let ok = |s: &&Sample| {
+    let allowed = |s: &&Sample| {
         s.home == cfg.home
-            && in_view(view, s)
             && !cfg.exclude_countries.contains(&s.country)
             && (s.stops == 0
                 || s.duration_min - (40.0 + miles(hlat, hlon, s.lat, s.lon) / 8.0)
                     <= cfg.max_extra_minutes)
     };
-    let usable: Vec<&Sample> = samples.iter().filter(ok).collect();
+    let usable: Vec<&Sample> = samples.iter().filter(allowed).filter(|s| in_view(view, s)).collect();
+    // Every recent trip to a destination, of any length, newest scan first.
+    let mut trips: HashMap<&str, Vec<(i64, &Sample)>> = HashMap::new();
+    for s in samples.iter().filter(allowed) {
+        if now.saturating_sub(s.scanned_at) <= OPTION_MAX_AGE && s.start_date >= first && s.start_date <= last {
+            if let Some(n) = nights(s) {
+                trips.entry(&s.dest_id).or_default().push((n, s));
+            }
+        }
+    }
+    let options = |dest: &str| -> Vec<TripOption> {
+        let mut t = trips.get(dest).cloned().unwrap_or_default();
+        t.sort_by(|a, b| b.1.scanned_at.cmp(&a.1.scanned_at));
+        let mut seen = std::collections::HashSet::new();
+        t.retain(|(_, s)| seen.insert((&s.start_date, &s.end_date)));
+        t.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.price.total_cmp(&b.1.price)));
+        let mut per_length: HashMap<i64, usize> = HashMap::new();
+        t.into_iter()
+            .filter(|(n, _)| {
+                let c = per_length.entry(*n).or_default();
+                *c += 1;
+                *c <= OPTIONS_PER_LENGTH
+            })
+            .map(|(n, s)| TripOption {
+                nights: n,
+                start_date: s.start_date.clone(),
+                end_date: s.end_date.clone(),
+                price: s.price,
+                airline: s.airline.clone(),
+                stops: s.stops,
+                carry_on: carry_on(&s.airline),
+                scanned_at: s.scanned_at,
+            })
+            .collect()
+    };
     let latest = samples.iter().filter(|s| s.home == cfg.home).map(|s| s.scanned_at).max().unwrap_or(0);
     let mut best: HashMap<&str, &Sample> = HashMap::new();
     let mut history: HashMap<&str, Vec<f64>> = HashMap::new();
@@ -506,7 +572,7 @@ fn deals(samples: &[Sample], cfg: &Config, now: u64, view: &str) -> Vec<Deal> {
             } else {
                 "normal"
             };
-            Deal { sample: s.clone(), nights: nights(s), miles: d, expected, ratio, basis, level }
+            Deal { sample: s.clone(), nights: nights(s), miles: d, expected, ratio, basis, level, carry_on: carry_on(&s.airline), options: options(&s.dest_id) }
         })
         .collect();
     out.sort_by(|a, b| a.ratio.total_cmp(&b.ratio));
@@ -656,6 +722,16 @@ mod tests {
         let place = &Config::default().places[0];
         let s = parse_place(body, place, 1, "PIT", "1 week", 1).unwrap().unwrap();
         assert_eq!((s.price, s.dest_id.as_str(), nights(&s)), (730.0, "airport:MID", Some(6)));
+        assert_eq!((carry_on("Allegiant and Breeze"), carry_on("American and JetBlue"), carry_on("LATAM")), ("no", "yes", "unknown"));
+        let mut o: Vec<Sample> = (0..5).map(|i| {
+            let mut s = sample("orlando", 28.5, -81.4, 100.0 + i as f64, 140.0, 0);
+            s.start_date = format!("1970-01-{:02}", 10 + i);
+            s.end_date = format!("1970-01-{:02}", 13 + i);
+            s
+        }).collect();
+        o.push(o[0].clone());
+        let d = deals(&o, &Config::default(), 0, "short");
+        assert_eq!(d[0].options.iter().map(|x| x.price).collect::<Vec<_>>(), vec![100.0, 101.0, 102.0]);
         assert_eq!(iso_date(1797206400), "2026-12-14");
         assert_eq!(months_in_window(1797206400, 8), vec![12, 1, 2]);
     }
