@@ -24,6 +24,8 @@ struct Config {
     /// Single destinations that the area searches do not return.
     places: Vec<Place>,
     exclude_countries: Vec<String>,
+    /// Airport codes that stay on the page when the layover is long.
+    always_show: Vec<String>,
     /// Only trips that start within this many weeks are scanned and shown.
     weeks_ahead: u64,
     /// SerpApi `travel_duration`: 1 = weekend, 2 = one week, 3 = two weeks.
@@ -79,6 +81,7 @@ impl Default for Config {
                 Place { name: "Puerto Escondido".into(), country: "Mexico".into(), airport: "PXM".into(), lat: 15.877, lon: -97.089 },
             ],
             exclude_countries: vec!["Canada".into()],
+            always_show: vec!["AUS".into(), "SAN".into()],
             weeks_ahead: 8,
             trip_lengths: vec![2],
             stops: 2,
@@ -494,6 +497,7 @@ fn deals(samples: &[Sample], cfg: &Config, now: u64, view: &str) -> Vec<Deal> {
         s.home == cfg.home
             && !cfg.exclude_countries.contains(&s.country)
             && (s.stops == 0
+                || cfg.always_show.contains(&s.airport)
                 || s.duration_min - (40.0 + miles(hlat, hlon, s.lat, s.lon) / 8.0)
                     <= cfg.max_extra_minutes)
     };

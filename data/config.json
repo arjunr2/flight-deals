@@ -51,6 +51,10 @@
   "exclude_countries": [
     "Canada"
   ],
+  "always_show": [
+    "AUS",
+    "SAN"
+  ],
   "weeks_ahead": 8,
   "trip_lengths": [
     2
