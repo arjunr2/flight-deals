@@ -1,7 +1,7 @@
 name: Scan fares
 on:
   schedule:
-    - cron: "17 11 */3 * *"
+    - cron: "17 6 */3 * *"
   workflow_dispatch:
   # A code or settings change publishes the page again from the stored fares, with no scan.
   push:
@@ -23,12 +23,23 @@ jobs:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --release
+      # A scheduled run does not scan when a scan ran in the last 20 hours (a manual scan that day).
+      - name: Choose scan or publish only
+        id: mode
+        run: |
+          last=$(tail -n 1 data/samples.jsonl | sed -n 's/.*"scanned_at":\([0-9]*\).*/\1/p')
+          age=$(( $(date +%s) - ${last:-0} ))
+          if [ "${{ github.event_name }}" = push ] || { [ "${{ github.event_name }}" = schedule ] && [ "$age" -lt 72000 ]; }; then
+            echo "mode=site" >> "$GITHUB_OUTPUT"
+          else
+            echo "mode=scan" >> "$GITHUB_OUTPUT"
+          fi
       - name: Scan
         id: scan
         continue-on-error: true
         env:
           SERPAPI_KEY: ${{ secrets.SERPAPI_KEY }}
-        run: ./target/release/flight-deals ${{ github.event_name == 'push' && 'site' || 'scan' }}
+        run: ./target/release/flight-deals ${{ steps.mode.outputs.mode }}
       - name: Store the fares
         run: |
           git config user.name "github-actions[bot]"
