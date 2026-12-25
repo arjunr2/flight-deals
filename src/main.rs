@@ -76,16 +76,14 @@ impl Default for Config {
                 area("Central America", "/m/01tzh", 720, None),
                 area("South America", "/m/06n3y", 960, None),
             ],
-            places: vec![
-                Place { name: "Mérida".into(), country: "Mexico".into(), airport: "MID".into(), lat: 20.937, lon: -89.658 },
-            ],
+            places: vec![],
             exclude_countries: vec!["Canada".into()],
             always_show: vec!["AUS".into(), "SAN".into()],
             weeks_ahead: 8,
             trip_lengths: vec![2],
             stops: 2,
             max_extra_minutes: 210.0,
-            scan_interval_hours: 96,
+            scan_interval_hours: 72,
             good_ratio: 0.80,
             great_ratio: 0.65,
         }
@@ -722,7 +720,7 @@ mod tests {
         let body = r#"{"start_date":"2027-01-07","end_date":"2027-01-13","flights":[
             {"price":500,"duration":900,"number_of_stops":2,"airline":"X"},
             {"price":730,"duration":423,"number_of_stops":1,"airline":"American"}]}"#;
-        let place = &Config::default().places[0];
+        let place = &Place { name: "Mérida".into(), country: "Mexico".into(), airport: "MID".into(), lat: 20.937, lon: -89.658 };
         let s = parse_place(body, place, 1, "PIT", "1 week", 1).unwrap().unwrap();
         assert_eq!((s.price, s.dest_id.as_str(), nights(&s)), (730.0, "airport:MID", Some(6)));
         assert_eq!((carry_on("Allegiant and Breeze"), carry_on("American and JetBlue"), carry_on("LATAM")), ("no", "yes", "unknown"));
