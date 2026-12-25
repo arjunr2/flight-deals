@@ -39,13 +39,6 @@
       "airport": "MID",
       "lat": 20.937,
       "lon": -89.658
-    },
-    {
-      "name": "Puerto Escondido",
-      "country": "Mexico",
-      "airport": "PXM",
-      "lat": 15.877,
-      "lon": -97.089
     }
   ],
   "exclude_countries": [

@@ -78,7 +78,6 @@ impl Default for Config {
             ],
             places: vec![
                 Place { name: "Mérida".into(), country: "Mexico".into(), airport: "MID".into(), lat: 20.937, lon: -89.658 },
-                Place { name: "Puerto Escondido".into(), country: "Mexico".into(), airport: "PXM".into(), lat: 15.877, lon: -97.089 },
             ],
             exclude_countries: vec!["Canada".into()],
             always_show: vec!["AUS".into(), "SAN".into()],
