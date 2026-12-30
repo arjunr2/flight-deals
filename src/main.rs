@@ -107,6 +107,16 @@ struct Sample {
     stops: u32,
     airline: String,
     trip: String,
+    /// The search asked for a price that includes a carry-on bag.
+    #[serde(default)]
+    bags: bool,
+    /// Estimated carry-on fee that `with_carry_on` added to `price`. Never stored.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    fee: f64,
+}
+
+fn is_zero(x: &f64) -> bool {
+    *x == 0.0
 }
 
 #[derive(Deserialize)]
@@ -167,6 +177,8 @@ fn parse_destinations(body: &str, home: &str, trip: &str, now: u64) -> Result<Ve
                 stops: d.number_of_stops.unwrap_or(0),
                 airline: d.airline.unwrap_or_default(),
                 trip: trip.into(),
+                bags: false,
+                fee: 0.0,
             })
         })
         .collect())
@@ -217,6 +229,8 @@ fn parse_place(body: &str, place: &Place, max_stops: u32, home: &str, trip: &str
             stops: f.number_of_stops.unwrap_or(0),
             airline: f.airline.unwrap_or_default(),
             trip: trip.into(),
+            bags: false,
+            fee: 0.0,
         }))
 }
 
@@ -315,17 +329,23 @@ async fn scan(app: &App, key: &str) -> Result<usize, String> {
     for area in &cfg.areas {
         for &month in &months {
             for &len in area.trip_lengths.as_ref().unwrap_or(&cfg.trip_lengths) {
-                let body = search(vec![
+                // Trips of a week or more are priced with a carry-on bag. A weekend
+                // search also returns trips under 4 nights, which do not need one.
+                let bags = len >= 2;
+                let mut params = vec![
                     ("arrival_area_id", area.kgmid.clone()),
                     ("month", month.to_string()),
                     ("travel_duration", len.to_string()),
                     ("stops", cfg.stops.to_string()),
                     ("max_duration", area.max_duration.to_string()),
-                ])
-                .await?;
+                ];
+                if bags {
+                    params.push(("bags", "1".into()));
+                }
+                let body = search(params).await?;
                 let trip = trip_name(len);
                 match parse_destinations(&body, &cfg.home, trip, t) {
-                    Ok(s) => found.extend(s),
+                    Ok(s) => found.extend(s.into_iter().map(|s| Sample { bags, ..s })),
                     // SerpApi reports an empty result set as an error string.
                     Err(e) if no_results(&e) => {}
                     Err(e) => return Err(format!("{} month {month} {trip}: {e}", area.name)),
@@ -432,6 +452,7 @@ struct TripOption {
     airline: String,
     stops: u32,
     carry_on: &'static str,
+    fee: f64,
     scanned_at: u64,
 }
 
@@ -446,6 +467,35 @@ fn carry_on(airline: &str) -> &'static str {
         "yes"
     } else {
         "unknown"
+    }
+}
+
+/// Estimated round-trip price to add a carry-on to the cheapest fare of an airline
+/// that does not include one. Breeze, Frontier and United are measured from PIT.
+fn carry_on_fee(airline: &str) -> f64 {
+    const FEES: &[(&str, f64)] = &[("United", 130.0), ("Spirit", 90.0), ("Breeze", 80.0), ("Frontier", 75.0)];
+    FEES.iter().filter(|f| airline.contains(f.0)).map(|f| f.1).fold(0.0, f64::max).max(if carry_on(airline) == "no" { 70.0 } else { 0.0 })
+}
+
+/// A trip of 4 nights or more is shown at a price that includes a carry-on bag.
+/// When the search did not ask for one, an estimated fee is added.
+fn with_carry_on(s: &Sample) -> Sample {
+    let mut s = s.clone();
+    if !s.bags && nights(&s).is_some_and(|n| n >= 4) {
+        s.fee = carry_on_fee(&s.airline);
+        s.price += s.fee;
+    }
+    s
+}
+
+/// "yes": in the price. "added": estimated fee added. Else the airline estimate.
+fn bag_label(s: &Sample) -> &'static str {
+    if s.bags {
+        "yes"
+    } else if s.fee > 0.0 {
+        "added"
+    } else {
+        carry_on(&s.airline)
     }
 }
 
@@ -490,6 +540,7 @@ fn median(v: &mut [f64]) -> f64 {
 fn deals(samples: &[Sample], cfg: &Config, now: u64, view: &str) -> Vec<Deal> {
     let (first, last) = (iso_date(now), iso_date(now + cfg.weeks_ahead * 7 * 86400));
     let Some((hlat, hlon)) = home_coords(&cfg.home) else { return vec![] };
+    let samples: Vec<Sample> = samples.iter().map(with_carry_on).collect();
     let allowed = |s: &&Sample| {
         s.home == cfg.home
             && !cfg.exclude_countries.contains(&s.country)
@@ -528,7 +579,8 @@ fn deals(samples: &[Sample], cfg: &Config, now: u64, view: &str) -> Vec<Deal> {
                 price: s.price,
                 airline: s.airline.clone(),
                 stops: s.stops,
-                carry_on: carry_on(&s.airline),
+                carry_on: bag_label(s),
+                fee: s.fee,
                 scanned_at: s.scanned_at,
             })
             .collect()
@@ -573,7 +625,7 @@ fn deals(samples: &[Sample], cfg: &Config, now: u64, view: &str) -> Vec<Deal> {
             } else {
                 "normal"
             };
-            Deal { sample: s.clone(), nights: nights(s), miles: d, expected, ratio, basis, level, carry_on: carry_on(&s.airline), options: options(&s.dest_id) }
+            Deal { sample: s.clone(), nights: nights(s), miles: d, expected, ratio, basis, level, carry_on: bag_label(s), options: options(&s.dest_id) }
         })
         .collect();
     out.sort_by(|a, b| a.ratio.total_cmp(&b.ratio));
@@ -682,6 +734,7 @@ mod tests {
             country: "United States".into(), lat, lon, airport: String::new(),
             start_date: "1970-01-20".into(), end_date: String::new(), price,
             duration_min: dur, stops, airline: String::new(), trip: "1 week".into(),
+            bags: false, fee: 0.0,
         }
     }
 
@@ -723,6 +776,14 @@ mod tests {
         let place = &Place { name: "Mérida".into(), country: "Mexico".into(), airport: "MID".into(), lat: 20.937, lon: -89.658 };
         let s = parse_place(body, place, 1, "PIT", "1 week", 1).unwrap().unwrap();
         assert_eq!((s.price, s.dest_id.as_str(), nights(&s)), (730.0, "airport:MID", Some(6)));
+        let mut u = sample("u", 30.0, -90.0, 200.0, 150.0, 0);
+        (u.airline, u.end_date) = ("United".into(), "1970-01-24".into());
+        let w = with_carry_on(&u);
+        assert_eq!((w.price, bag_label(&w)), (330.0, "added"));
+        u.bags = true;
+        assert_eq!((with_carry_on(&u).price, bag_label(&with_carry_on(&u))), (200.0, "yes"));
+        (u.bags, u.end_date) = (false, "1970-01-23".into());
+        assert_eq!((with_carry_on(&u).price, bag_label(&with_carry_on(&u))), (200.0, "no"));
         assert_eq!((carry_on("Allegiant and Breeze"), carry_on("American and JetBlue"), carry_on("LATAM")), ("no", "yes", "unknown"));
         let mut o: Vec<Sample> = (0..5).map(|i| {
             let mut s = sample("orlando", 28.5, -81.4, 100.0 + i as f64, 140.0, 0);
