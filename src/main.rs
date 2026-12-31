@@ -32,8 +32,9 @@ struct Config {
     trip_lengths: Vec<u32>,
     /// SerpApi `stops`: 1 = nonstop, 2 = one stop or fewer, 3 = two or fewer.
     stops: u32,
-    /// Largest time above the estimated nonstop time, for a flight with stops.
-    max_extra_minutes: f64,
+    /// Longest estimated layover. The searches report only the total time, so the
+    /// layover is the total minus the estimated nonstop time and `STOP_MINUTES`.
+    max_layover_minutes: f64,
     scan_interval_hours: u64,
     good_ratio: f64,
     great_ratio: f64,
@@ -82,7 +83,7 @@ impl Default for Config {
             weeks_ahead: 8,
             trip_lengths: vec![2],
             stops: 2,
-            max_extra_minutes: 210.0,
+            max_layover_minutes: 300.0,
             scan_interval_hours: 72,
             good_ratio: 0.80,
             great_ratio: 0.65,
@@ -499,6 +500,9 @@ fn bag_label(s: &Sample) -> &'static str {
     }
 }
 
+/// Extra flight time that one stop adds to a route: the detour, a descent and a climb.
+const STOP_MINUTES: f64 = 50.0;
+
 const OPTIONS_PER_LENGTH: usize = 3;
 /// Trips from scans older than this are not offered as options.
 const OPTION_MAX_AGE: u64 = 9 * 86400;
@@ -546,8 +550,8 @@ fn deals(samples: &[Sample], cfg: &Config, now: u64, view: &str) -> Vec<Deal> {
             && !cfg.exclude_countries.contains(&s.country)
             && (s.stops == 0
                 || cfg.always_show.contains(&s.airport)
-                || s.duration_min - (40.0 + miles(hlat, hlon, s.lat, s.lon) / 8.0)
-                    <= cfg.max_extra_minutes)
+                || s.duration_min - (40.0 + miles(hlat, hlon, s.lat, s.lon) / 8.0) - STOP_MINUTES * s.stops as f64
+                    <= cfg.max_layover_minutes)
     };
     let usable: Vec<&Sample> = samples.iter().filter(allowed).filter(|s| in_view(view, s)).collect();
     // Every recent trip to a destination, of any length, newest scan first.
